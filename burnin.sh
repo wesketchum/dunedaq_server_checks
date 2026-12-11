@@ -399,7 +399,7 @@ gen_fio_job() { # gen_fio_job MODE SECS PHASEDIR MBPS
 
 run_phase() {
     PHASE=$1
-    local pd=$RUN/phases/$1 secs cpu vm fmode nsecs workers avail per spid="" fpid="" npid="" a
+    local pd=$RUN/phases/$1 secs cpu vm fmode nsecs workers avail spid="" fpid="" npid="" a
     secs=$(awk -v h="$(pv HOURS 0)" 'BEGIN{printf "%d", h*3600}')
     ((QUICK)) && secs=$QUICK_PHASE_SECS
     ((secs > 0)) || { log "phase $1 has 0 hours, skipping"; return; }
@@ -419,8 +419,8 @@ run_phase() {
             workers=${VM_WORKERS:-$((4 * $(find /sys/devices/system/node -maxdepth 1 -name 'node[0-9]*' | wc -l)))}
             ((workers > 0)) || workers=4
             avail=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
-            per=$((avail * vm / 100 / workers))
-            a+=(--vm "$workers" --vm-bytes "${per}m" --vm-keep --verify)
+            # stress-ng divides --vm-bytes among the workers
+            a+=(--vm "$workers" --vm-bytes "$((avail * vm / 100))m" --vm-keep --verify)
         fi
         nice -n 10 stress-ng "${a[@]}" >"$pd/stress.out" 2>&1 &
         spid=$!; CHILD_PIDS+=("$spid")
