@@ -1,0 +1,7 @@
+qc_config_*
+qc_burnin_*
+*.tar.gz
+tools/
+__pycache__/
+.DS_Store
+.claude/
