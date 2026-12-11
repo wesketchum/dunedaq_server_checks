@@ -24,9 +24,9 @@ _power() {
     esac
 }
 
-_hwmon_inputs=()
-_hwmon_header() {
-    local f dir n lbl col hdr=""
+_hwmon_inputs=() _hwmon_cols=""
+_hwmon_find() { # sets both; call it directly, not in $(...), or they are lost with the subshell
+    local f dir n lbl col
     for f in /sys/class/hwmon/hwmon*/temp*_input; do
         [[ -r $f ]] || continue
         dir=${f%/*}
@@ -35,9 +35,8 @@ _hwmon_header() {
         col="T:${n}:${dir##*/}:${lbl}"
         col=${col//[ ,]/_}
         _hwmon_inputs+=("$f")
-        hdr+=",$col"
+        _hwmon_cols+=",$col"
     done
-    printf '%s' "$hdr"
 }
 
 _cpu_mhz() { # prints avg,min
@@ -71,7 +70,7 @@ _drive_temps() { # appends epoch,drive,celsius rows
                 /^194 |^190 / && !done {print $10+0; done=1}
                 /Current Drive Temperature:/ && !done {print $4+0; done=1}
                 /^Temperature:/ && !done {print $2+0; done=1}')
-            [[ -n $t ]] && echo "$now,${dev}_${typ},$t" >>"$out"
+            [[ -n $t ]] && echo "$now,${dev}_${typ//,/_},$t" >>"$out"
         done < <(grep -v '^#' "$RUN/monitor/smart_scan.txt")
     fi
     for c in /dev/nvme[0-9]*; do
@@ -105,7 +104,8 @@ monitor_loop() {
     have smartctl && smartctl --scan-open 2>/dev/null | grep -v '^#' >"$md/smart_scan.txt"
     _detect_power
     echo "$_power_method" >"$md/power_method.txt"
-    echo "epoch,phase,load1,mem_used_pct,cpu_mhz_avg,cpu_mhz_min,power_w,edac_ce,edac_ue,throttle_count$(_hwmon_header)" >"$md/fast.csv"
+    _hwmon_find
+    echo "epoch,phase,load1,mem_used_pct,cpu_mhz_avg,cpu_mhz_min,power_w,edac_ce,edac_ue,throttle_count$_hwmon_cols" >"$md/fast.csv"
     echo "epoch,drive,temp_c" >"$md/drive_temps.csv"
     echo "epoch,iface,temp_c" >"$md/nic_temps.csv"
     if have iostat; then

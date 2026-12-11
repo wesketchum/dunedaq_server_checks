@@ -12,28 +12,30 @@
 #   -p, --profile NAME|FILE   typical, storage, or a profile file (see profiles/)
 #   -d, --disk DIR            a directory on each filesystem to load (repeatable), e.g. the mount
 #                             point of each data array. Only qcfio.* files are written, and removed.
+#   --ssd DIR                 like -d, for an SSD array that is not recognised as one (see --ssd-hours)
 #   -n, --net-pair IFA:IFB    two ports cabled to each other (repeatable). IFB is moved into a
 #                             private network namespace for the test and returned afterwards.
 #   --net-peer IF:IP          send to iperf3 servers on IP (ports 5201-5204) through IF
 #   --list                    show network ports and filesystems on this server, then exit
-# How long
+# How long (a longer phase needs longer --net-hours and --ssd-hours too)
 #   --hours NAME=H            length of one phase in hours, fractions allowed (repeatable)
 #   --net-hours NAME=H        hours of network load inside one phase (repeatable)
-#   --scale F                 multiply every phase and network length by F (e.g. 0.05 for a test)
+#   --ssd-hours NAME=H        hours of disk load on SSD arrays inside one phase (repeatable)
+#   --scale F                 multiply the phase, network and SSD hours by F (e.g. 0.05)
 #   --idle-minutes N          idle power measurement (default 10)
 #   --bench-seconds N         length of each benchmark (default 120)
 #   --quick                   smoke test: 5 min phases, 20 s benchmarks, small files
 #   --skip-bench / --skip-burnin
 # Other
 #   -o, --outdir DIR          run directory, new or empty (default ./qc_burnin_<serial>_<host>_<UTC time>)
-#   --hpl-log FILE            copy an HPL output file into the run directory
+#   --attach FILE             copy a file into the run directory
 #   --net-subnet A.B          first two octets of the private loopback subnets (default 10.250)
 #   --net-force               allow ports that have IP addresses (dangerous on a live network)
 #   --keep-files              keep fio test files
 #   --report DIR              only rebuild results.json / results.txt for a run directory
 #
 # Run it detached from your login session, e.g.
-#   systemd-run --unit=qc-burnin --collect /path/burnin.sh -p storage -d /data -n PORT_A:PORT_B
+#   systemd-run --unit=qc-burnin --collect bash /path/burnin.sh -p storage -d /data -o /root/run
 #   journalctl -fu qc-burnin
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -57,18 +59,19 @@ FIO_READ_JOBS=2 FIO_READ_BS=4M FIO_READ_QD=4 FIO_READ_FILE_GB=256
 FIO_FILE_GB=16 FIO_VERIFY_JOBS=4 FIO_VERIFY_BS=128k
 DEFAULT_DISK_TARGETS=()
 IDLE_MINUTES=10
-PHASE_KEYS=(HOURS CPU_LOAD VM_PCT FIO_MODE FIO_MBPS NET_HOURS NET_GBPS NET_DIR)
+PHASE_KEYS=(HOURS CPU_LOAD VM_PCT FIO_MODE FIO_MBPS SSD_HOURS NET_HOURS NET_GBPS NET_DIR)
 
-PROFILE="" OUT="" HPL_LOG="" QUICK=0 SKIP_BENCH=0 SKIP_BURNIN=0 KEEP=0 SCALE=""
+PROFILE="" OUT="" ATTACH="" QUICK=0 SKIP_BENCH=0 SKIP_BURNIN=0 KEEP=0 SCALE=""
 IDLE_OVERRIDE="" BENCH_OVERRIDE=""
-DISK_ARGS=() NET_PAIR_ARGS=() NET_PEER_ARGS=() PHASE_HOURS=() PHASE_NET_HOURS=()
+DISK_ARGS=() NET_PAIR_ARGS=() NET_PEER_ARGS=() PHASE_HOURS=() PHASE_NET_HOURS=() PHASE_SSD_HOURS=()
+declare -A IS_SSD=()
 ORIG_ARGS="$0 $*"
 
-usage() { sed -n '2,37p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,39p' "$0"; exit "${1:-0}"; }
 
 # Help the operator pick -d and -n arguments.
 list_targets() {
-    local p ifc spd lnk ips drv bus numa
+    local p ifc spd lnk ips drv bus numa line
     echo "Network ports (physical):"
     printf '  %-16s %-9s %-5s %-8s %-13s %-5s %s\n' PORT MAX_SPEED LINK DRIVER PCI NUMA "IP ADDRESSES (ports with an address are refused)"
     for p in /sys/class/net/*; do
@@ -85,26 +88,31 @@ list_targets() {
     echo "  Ports of the same card normally share a PCI address except for the last digit; cable two of them"
     echo "  together and pass -n PORT_A:PORT_B."
     echo
-    echo "Filesystems (pass a directory on each data array with -d):"
-    df -hT -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs 2>/dev/null | sed 's/^/  /'
+    echo "Filesystems (pass a directory on each data array with -d, or --ssd if KIND is wrong for an SSD array):"
+    df -hT -x tmpfs -x devtmpfs -x overlay -x squashfs -x efivarfs 2>/dev/null | while read -r line; do
+        if [[ $line == Filesystem* ]]; then printf '  KIND  %s\n' "$line"
+        else printf '  %-5s %s\n' "$(disk_kind "/${line#*% /}")" "$line"; fi
+    done
 }
 
 while (($#)); do
     case $1 in
         -p|--profile) PROFILE=$2; shift 2 ;;
         -d|--disk) DISK_ARGS+=("$2"); shift 2 ;;
+        --ssd) DISK_ARGS+=("$2"); IS_SSD[$2]=1; shift 2 ;;
         -n|--net-pair) NET_PAIR_ARGS+=("$2"); shift 2 ;;
         --net-peer) NET_PEER_ARGS+=("$2"); shift 2 ;;
         -o|--outdir) OUT=$2; shift 2 ;;
         --hours|--phase-hours) PHASE_HOURS+=("$2"); shift 2 ;;
         --net-hours) PHASE_NET_HOURS+=("$2"); shift 2 ;;
+        --ssd-hours) PHASE_SSD_HOURS+=("$2"); shift 2 ;;
         --scale) SCALE=$2; shift 2 ;;
         --idle-minutes) IDLE_OVERRIDE=$2; shift 2 ;;
         --bench-seconds) BENCH_OVERRIDE=$2; shift 2 ;;
         --quick) QUICK=1; shift ;;
         --skip-bench) SKIP_BENCH=1; shift ;;
         --skip-burnin) SKIP_BURNIN=1; shift ;;
-        --hpl-log) HPL_LOG=$2; shift 2 ;;
+        --attach) ATTACH=$2; shift 2 ;;
         --net-subnet) NET_SUBNET=$2; shift 2 ;;
         --net-force) NET_FORCE=1; shift ;;
         --keep-files) KEEP=1; shift ;;
@@ -121,7 +129,7 @@ done
 [[ -r $PROFILE ]] || die "profile not found: $PROFILE"
 # shellcheck source=profiles/typical.conf
 source "$PROFILE"
-[[ -z $HPL_LOG || -r $HPL_LOG ]] || die "cannot read $HPL_LOG"
+[[ -z $ATTACH || -r $ATTACH ]] || die "cannot read $ATTACH"
 [[ $NET_SUBNET =~ ^[0-9]+\.[0-9]+$ ]] || die "--net-subnet wants two octets, e.g. 10.250"
 
 # ---------- phase lengths ----------
@@ -136,11 +144,17 @@ for ph in "${PHASE_NET_HOURS[@]}"; do
     [[ " ${PHASES[*]} " == *" ${ph%%=*} "* ]] || die "no phase '${ph%%=*}' in this profile (phases: ${PHASES[*]})"
     printf -v "${ph%%=*}_NET_HOURS" '%s' "${ph#*=}"
 done
+for ph in "${PHASE_SSD_HOURS[@]}"; do
+    [[ $ph == *=* ]] && is_num "${ph#*=}" || die "--ssd-hours wants NAME=HOURS"
+    [[ " ${PHASES[*]} " == *" ${ph%%=*} "* ]] || die "no phase '${ph%%=*}' in this profile (phases: ${PHASES[*]})"
+    printf -v "${ph%%=*}_SSD_HOURS" '%s' "${ph#*=}"
+done
 if [[ -n $SCALE ]]; then
     is_num "$SCALE" || die "--scale wants a number"
     for ph in "${PHASES[@]}"; do
-        for k in HOURS NET_HOURS; do
+        for k in HOURS NET_HOURS SSD_HOURS; do
             v="${ph}_$k"
+            [[ $k == SSD_HOURS && -z ${!v:-} ]] && continue     # empty = the whole phase
             printf -v "$v" '%s' "$(awk -v h="${!v:-0}" -v f="$SCALE" 'BEGIN{printf "%.4g", h*f}')"
         done
     done
@@ -162,7 +176,7 @@ need=(python3 stress-ng fio)
 for t in "${need[@]}"; do have "$t" || die "missing $t (run setup.sh)"; done
 
 # ---------- disk targets ----------
-DISK_TARGETS=()
+DISK_TARGETS=() DISK_KINDS=()
 declare -A DISK_FS=()
 ((${#DISK_ARGS[@]})) || DISK_ARGS=("${DEFAULT_DISK_TARGETS[@]}")
 for dir in "${DISK_ARGS[@]}"; do
@@ -175,6 +189,7 @@ for dir in "${DISK_ARGS[@]}"; do
     [[ $mnt == / && $PROFILE_NAME == storage ]] && die "disk target $dir is on the root filesystem; the storage profile fills it to ${FIO_FILL_PCT}%"
     DISK_FS[$mnt]=$dir
     DISK_TARGETS+=("$dir")
+    if [[ -n ${IS_SSD[$dir]:-} ]]; then DISK_KINDS+=(ssd); else DISK_KINDS+=("$(disk_kind "$dir")"); fi
 done
 if [[ $PROFILE_NAME == storage && ${#DISK_TARGETS[@]} -eq 0 ]]; then
     die "the storage profile needs -d DIR on each data array (see --list)"
@@ -200,6 +215,7 @@ START_EPOCH=$(date +%s)
     echo "QUICK=$QUICK"
 } >"$RUN/run.env"
 log "suite $QC_VERSION, profile $PROFILE_NAME, run directory $RUN"
+for i in "${!DISK_TARGETS[@]}"; do log "disk target ${DISK_TARGETS[$i]}: ${DISK_KINDS[$i]}"; done
 
 set_phase() { echo "$1" >"$RUN/current_phase"; log "== phase: $1"; }
 
@@ -265,6 +281,7 @@ printf '%s\n' "${NET_RESOLVED[@]}" >"$RUN/net/targets.txt"
     done
     printf 'PHASES=%q\n' "${PHASES[*]}"
     printf 'DISK_TARGETS=%q\n' "${DISK_TARGETS[*]}"
+    printf 'DISK_KINDS=%q\n' "${DISK_KINDS[*]}"
     for PHASE in "${PHASES[@]}"; do
         for k in "${PHASE_KEYS[@]}"; do
             v="${PHASE}_$k"; printf '%s=%q\n' "$v" "${!v:-}"
@@ -357,32 +374,41 @@ if ((!SKIP_BENCH)); then
 fi
 
 # ---------- burn-in phases ----------
-gen_fio_job() { # gen_fio_job MODE SECS PHASEDIR MBPS
-    local mode=$1 secs=$2 pd=$3 mbps=$4 i dir avail per rd rate
+gen_fio_job() { # gen_fio_job MODE SECS PHASEDIR MBPS SSD_SECS
+    local mode=$1 secs=$2 pd=$3 mbps=$4 ssd_secs=$5 i dir avail per rd rate rt rg
     printf '[global]\nioengine=libaio\ndirect=1\ntime_based=1\nruntime=%s\nlog_avg_msec=10000\nper_job_logs=1\n' "$secs"
     # shellcheck disable=SC2016
     printf 'filename_format=qcfio.$jobname.$jobnum\n\n'
     for i in "${!DISK_TARGETS[@]}"; do
         dir=${DISK_TARGETS[$i]}
+        rt=""       # the jobs on an SSD array may stop before the phase ends
+        if [[ ${DISK_KINDS[$i]} == ssd ]] && ((ssd_secs < secs)); then
+            ((ssd_secs > 0)) || continue
+            rt="runtime=$ssd_secs\n"
+        fi
         avail=$(df -B1 --output=avail "$dir" | tail -1 | tr -d ' ')
         case $mode in
             seqwrite|mixed)
-                rd=0
-                [[ $mode == mixed ]] && rd=$((FIO_READ_FILE_GB * 1073741824 * FIO_READ_JOBS))
+                # the read files take at most 20% of the free space in all
+                rd=0 rg=$FIO_READ_FILE_GB
+                ((rg > avail / 5 / FIO_READ_JOBS / 1073741824)) && rg=$((avail / 5 / FIO_READ_JOBS / 1073741824))
+                ((rg > 0)) || rg=1
+                [[ $mode == mixed ]] && rd=$((rg * 1073741824 * FIO_READ_JOBS))
                 per=$(((avail - rd) / 100 * FIO_FILL_PCT / FIO_WRITE_JOBS))
                 [[ -n $FIO_MAX_FILE_GB ]] && ((per > FIO_MAX_FILE_GB * 1073741824)) && per=$((FIO_MAX_FILE_GB * 1073741824))
                 per=$((per / 1048576 * 1048576))
                 ((per > 0)) || { log "ERROR: no free space on $dir"; return 1; }
                 printf '[w%s]\ndirectory=%s\nrw=write\nbs=%s\niodepth=32\nnumjobs=%s\nsize=%s\nwrite_bw_log=%s/bw_w%s\n' \
                     "$i" "$dir" "$FIO_WRITE_BS" "$FIO_WRITE_JOBS" "$per" "$pd" "$i"
+                printf '%b' "$rt"
                 if [[ -n $mbps ]]; then
                     rate=$((mbps * 1000000 / FIO_WRITE_JOBS))
                     printf 'rate=%s\n' "$rate"
                 fi
                 printf '\n'
                 if [[ $mode == mixed ]]; then
-                    printf '[r%s]\ndirectory=%s\nrw=randread\nbs=%s\niodepth=%s\nnumjobs=%s\nsize=%sg\nwrite_bw_log=%s/bw_r%s\n\n' \
-                        "$i" "$dir" "$FIO_READ_BS" "$FIO_READ_QD" "$FIO_READ_JOBS" "$FIO_READ_FILE_GB" "$pd" "$i"
+                    printf '[r%s]\ndirectory=%s\nrw=randread\nbs=%s\niodepth=%s\nnumjobs=%s\nsize=%sg\nwrite_bw_log=%s/bw_r%s\n%b\n' \
+                        "$i" "$dir" "$FIO_READ_BS" "$FIO_READ_QD" "$FIO_READ_JOBS" "$rg" "$pd" "$i" "$rt"
                 fi
                 ;;
             randrw-verify)
@@ -390,7 +416,7 @@ gen_fio_job() { # gen_fio_job MODE SECS PHASEDIR MBPS
                 ((per > avail / 2 / FIO_VERIFY_JOBS)) && per=$((avail / 2 / FIO_VERIFY_JOBS / 1048576 * 1048576))
                 printf '[v%s]\ndirectory=%s\nrw=randrw\nrwmixread=50\nbs=%s\niodepth=16\nnumjobs=%s\nsize=%s\n' \
                     "$i" "$dir" "$FIO_VERIFY_BS" "$FIO_VERIFY_JOBS" "$per"
-                printf 'verify=crc32c\nverify_backlog=4096\nverify_fatal=1\nverify_state_save=0\nwrite_bw_log=%s/bw_v%s\n\n' "$pd" "$i"
+                printf 'verify=crc32c\nverify_backlog=4096\nverify_fatal=1\nverify_state_save=0\nwrite_bw_log=%s/bw_v%s\n%b\n' "$pd" "$i" "$rt"
                 ;;
             *) log "ERROR: unknown FIO_MODE $mode"; return 1 ;;
         esac
@@ -399,9 +425,9 @@ gen_fio_job() { # gen_fio_job MODE SECS PHASEDIR MBPS
 
 run_phase() {
     PHASE=$1
-    local pd=$RUN/phases/$1 secs cpu vm fmode nsecs workers avail spid="" fpid="" npid="" a
+    local pd=$RUN/phases/$1 secs cpu vm fmode nsecs dsecs workers avail spid="" fpid="" npid="" a
     secs=$(awk -v h="$(pv HOURS 0)" 'BEGIN{printf "%d", h*3600}')
-    ((QUICK)) && secs=$QUICK_PHASE_SECS
+    ((QUICK && secs > 0)) && secs=$QUICK_PHASE_SECS
     ((secs > 0)) || { log "phase $1 has 0 hours, skipping"; return; }
     mkdir -p "$pd"
     set_phase "$1"
@@ -409,8 +435,11 @@ run_phase() {
     nsecs=$(awk -v h="$(pv NET_HOURS 0)" 'BEGIN{printf "%d", h*3600}')
     ((nsecs > secs || (QUICK && nsecs > 0))) && nsecs=$secs
     ((${#NET_RESOLVED[@]})) || nsecs=0
+    dsecs=$secs
+    [[ -n $(pv SSD_HOURS) ]] && dsecs=$(awk -v h="$(pv SSD_HOURS)" 'BEGIN{printf "%d", h*3600}')
+    ((dsecs > secs || (QUICK && dsecs > 0))) && dsecs=$secs
     echo "$(date +%s) $secs" >"$pd/start"
-    log "phase $1: ${secs}s, cpu ${cpu}%, memory ${vm}%, disk $fmode $(pv FIO_MBPS), network ${nsecs}s at $(pv NET_GBPS line-rate) Gb/s $(pv NET_DIR bidir)"
+    log "phase $1: ${secs}s, cpu ${cpu}%, memory ${vm}%, disk $fmode $(pv FIO_MBPS) (SSD arrays ${dsecs}s), network ${nsecs}s at $(pv NET_GBPS line-rate) Gb/s $(pv NET_DIR bidir)"
 
     if ((cpu > 0 || vm > 0)); then
         a=(--timeout "${secs}s" --metrics-brief --log-file "$pd/stress.log" --yaml "$pd/stress.yaml")
@@ -426,9 +455,13 @@ run_phase() {
         spid=$!; CHILD_PIDS+=("$spid")
     fi
     if [[ $fmode != none && ${#DISK_TARGETS[@]} -gt 0 ]]; then
-        if gen_fio_job "$fmode" "$secs" "$pd" "$(pv FIO_MBPS)" >"$pd/fio.job"; then
-            fio --output-format=json --output="$pd/fio.json" "$pd/fio.job" >"$pd/fio.out" 2>&1 &
-            fpid=$!; CHILD_PIDS+=("$fpid")
+        if gen_fio_job "$fmode" "$secs" "$pd" "$(pv FIO_MBPS)" "$dsecs" >"$pd/fio.job"; then
+            if grep -q '^\[[wv]' "$pd/fio.job"; then
+                fio --output-format=json --output="$pd/fio.json" "$pd/fio.job" >"$pd/fio.out" 2>&1 &
+                fpid=$!; CHILD_PIDS+=("$fpid")
+            else
+                log "phase $1: no disk load (0 SSD hours)"
+            fi
         else
             echo 1 >"$pd/fio.rc"
         fi
@@ -456,7 +489,7 @@ net_teardown
 health_snapshot "$RUN/health_post"
 python3 "$HERE/lib/qc.py" health "$RUN/health_post"
 journalctl -k --since "@$START_EPOCH" --no-pager >"$RUN/kernel.log" 2>&1 || dmesg -T >"$RUN/kernel.log" 2>&1
-[[ -n $HPL_LOG ]] && mkdir -p "$RUN/extra" && cp "$HPL_LOG" "$RUN/extra/"
+[[ -n $ATTACH ]] && mkdir -p "$RUN/extra" && cp "$ATTACH" "$RUN/extra/"
 echo "END_EPOCH=$(date +%s)" >>"$RUN/run.env"
 echo "COMPLETE=1" >>"$RUN/run.env"
 FINISHED=1

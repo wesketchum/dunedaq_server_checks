@@ -253,7 +253,7 @@ def parse_storcli_controllers(text):
 
 def health(sdir):
     h = {"epoch": to_int(read(f"{sdir}/epoch.txt")), "boot_id": read(f"{sdir}/boot_id.txt").strip(),
-         "drives": {}, "edac": {"ce": 0, "ue": 0}, "sel": [], "nic": {}, "storcli": {}}
+         "drives": {}, "edac": {"ce": 0, "ue": 0}, "edac_found": False, "sel": [], "nic": {}, "storcli": {}}
     for p in sorted(glob.glob(f"{sdir}/smart/*.txt")):
         d = parse_smart(read(p))
         if d:
@@ -263,6 +263,7 @@ def health(sdir):
         m = re.match(r"^.*/(ce|ue)_count:(\d+)$", line)
         if m:
             h["edac"][m.group(1)] += int(m.group(2))
+            h["edac_found"] = True
     for line in read(f"{sdir}/sel_elist.txt").splitlines():
         if "|" in line and not line.startswith("#"):
             rid = line.split("|", 1)[0].strip()
@@ -315,8 +316,9 @@ def fio_bw_series(pd, prefix, ddir=None):
             total[b] = total.get(b, 0.0) + statistics.mean(v) * 1024 / 1e6
     if not total:
         return []
-    keys = sorted(total)[1:-1] or sorted(total)  # drop partial first/last minute
-    return [total[k] for k in keys]
+    lo, hi = min(total), max(total)
+    keys = range(lo + 1, hi) if hi - lo > 1 else sorted(total)  # drop partial first/last minute
+    return [total.get(k, 0.0) for k in keys]                    # a minute without any I/O counts as 0
 
 
 def rolling_min(series, n):
@@ -378,13 +380,13 @@ KERNEL_HW = [
     ("kernel bug / panic", r"Kernel panic|BUG:|general protection fault|Oops:"),
 ]
 KERNEL_OTHER = [
-    ("PCIe corrected error", r"PCIe Bus Error.*severity=Corrected|AER: Corrected"),
+    ("PCIe corrected error", r"PCIe Bus Error.*severity=Correct|AER: (Multiple )?Correct"),
     ("thermal event", r"temperature above threshold|clock throttled|thermal_zone|critical temperature"),
     ("out of memory", r"Out of memory|oom-kill|invoked oom-killer"),
     ("call trace", r"Call Trace"),
 ]
 NIC_BAD = r"err|drop|discard|crc|miss|timeout|fifo|illegal|fault|reset|hang"
-PHASE_KEYS = ["HOURS", "CPU_LOAD", "VM_PCT", "FIO_MODE", "FIO_MBPS", "NET_HOURS", "NET_GBPS", "NET_DIR"]
+PHASE_KEYS = ["HOURS", "CPU_LOAD", "VM_PCT", "FIO_MODE", "FIO_MBPS", "SSD_HOURS", "NET_HOURS", "NET_GBPS", "NET_DIR"]
 
 
 def temp_kind(name):
@@ -402,7 +404,9 @@ def measure_health(rdir):
         return None
     pre, post = load_health(f"{rdir}/health_pre"), load_health(f"{rdir}/health_post")
     H = {"edac": {"ce_delta": post["edac"]["ce"] - pre["edac"]["ce"], "ue_delta": post["edac"]["ue"] - pre["edac"]["ue"],
-                  "ce_total": post["edac"]["ce"], "ue_total": post["edac"]["ue"]}}
+                  "ce_total": post["edac"]["ce"], "ue_total": post["edac"]["ue"], "found": post.get("edac_found", True)}}
+    H["drives_missing"] = ([f"{d.get('model')} {sn}" for sn, d in pre["drives"].items() if sn not in post["drives"]]
+                           + [p for p in pre["storcli"] if p not in post["storcli"]])
     old = {e["id"] for e in pre["sel"]}
     H["sel_new"] = [e["text"] for e in post["sel"] if e["id"] not in old]
     H["drives"] = []
@@ -517,6 +521,7 @@ def measure_bench(rdir, disks, links):
 
 def measure_phases(rdir, phases, P, disks, links):
     out = []
+    kinds = dict(zip(disks, P.get("DISK_KINDS", "").split()))
     for ph in phases:
         pd = f"{rdir}/phases/{ph}"
         E = {"name": ph, "settings": {k.lower(): P.get(f"{ph}_{k}", "") for k in PHASE_KEYS}}
@@ -545,7 +550,7 @@ def measure_phases(rdir, phases, P, disks, links):
                 rs = fio_bw_series(pd, f"bw_r{i}", 0) or fio_bw_series(pd, f"bw_v{i}", 0)
                 if not ws:
                     continue
-                t = {"target": d, "write_mean_mbps": round(statistics.mean(ws)), "write_worst_10min_mbps": round(rolling_min(ws, 10)),
+                t = {"target": d, "kind": kinds.get(d), "hours": round(len(ws) / 60, 2), "write_mean_mbps": round(statistics.mean(ws)), "write_worst_10min_mbps": round(rolling_min(ws, 10)),
                      "write_worst_1min_mbps": round(min(ws)),
                      "write_hourly_mbps": [round(statistics.mean(ws[h:h + 60])) for h in range(0, len(ws), 60)]}
                 if rs:
@@ -641,7 +646,7 @@ def results_text(M):
             f = E["fio"]
             o.append(f"    fio exit {f['exit']}" + (f", errors: {'; '.join(f['errors'])}" if f["errors"] else ", no I/O or verify errors"))
             for t in f["targets"]:
-                o.append(f"    {t['target']}: write mean {t['write_mean_mbps']} MB/s, worst 10-min {t['write_worst_10min_mbps']}, "
+                o.append(f"    {t['target']} ({t['kind'] or 'disk'}): {t['hours']} h, write mean {t['write_mean_mbps']} MB/s, worst 10-min {t['write_worst_10min_mbps']}, "
                          f"worst 1-min {t['write_worst_1min_mbps']}" + (f"; read mean {t['read_mean_mbps']} MB/s" if "read_mean_mbps" in t else "")
                          + (f", read p99 {t['read_p99_ms']} ms" if "read_p99_ms" in t else ""))
                 if len(t["write_hourly_mbps"]) > 1:
@@ -670,6 +675,8 @@ def results_text(M):
         o.append(f"  Drives: {len(H['drives'])}, with SMART problems or error counters: {len(bad)}"
                  + "".join(f"\n    {d['model']} {d['serial']}: health {d['health']}, {d['error_counters']}" for d in bad))
         sc = [s for s in H["storcli"] if any(s["deltas"].values())]
+        if H["drives_missing"]:
+            o.append("  Drives present before and missing after: " + ", ".join(H["drives_missing"]))
         if H["storcli"]:
             o.append(f"  RAID controller drives: {len(H['storcli'])}, states {sorted({s['state'] for s in H['storcli']})}, counters increased: {len(sc)}")
         o.append(f"  NIC error/drop counters increased: {len(H['nic_counter_deltas'])}"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Record the hardware, firmware and OS configuration of a server, with:
 # lscpu, lsmem, dmidecode, lshw, lspci -vvv, ethtool, hwloc, nvme, numactl,
-# storcli, smartctl, ipmitool. Read-only: changes nothing on the system.
+# storcli, smartctl, ipmitool. Read-only; loads the IPMI kernel modules if needed.
 # Writes OUTDIR/config.json and summary.txt (the same information as tables, as printed by
 # show_config.py), plus the raw tool output, and OUTDIR.tar.gz.
 #

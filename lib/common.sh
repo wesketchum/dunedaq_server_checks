@@ -55,19 +55,26 @@ system_serial() {
 }
 
 # not_a_disk DIR: succeeds, and prints why, if DIR is not on a real disk: held in RAM (tmpfs, zram),
-# an overlay, or a loop device, as the root of a live system is. QC_ALLOW_VIRTUAL_DISK=1 lets the
+# an overlay or a loop device (as the root of a live system is), or on a network filesystem. QC_ALLOW_VIRTUAL_DISK=1 lets the
 # suite be tested in a container or on a loop device.
 not_a_disk() {
     local fst src bad
     [[ ${QC_ALLOW_VIRTUAL_DISK:-0} == 1 ]] && return 1
     fst=$(df --output=fstype "$1" | tail -1)
-    [[ $fst =~ ^(tmpfs|ramfs|overlay|squashfs)$ ]] && { echo "$fst"; return 0; }
+    [[ $fst =~ ^(tmpfs|ramfs|overlay|squashfs|nfs.*|cifs|smb.*|ceph|9p|fuse\..*)$ ]] && { echo "$fst"; return 0; }
     src=$(df --output=source "$1" | tail -1)
     [[ $src == /dev/* ]] || return 1
     # every device underneath, e.g. live-rw (dm) -> loop1
     bad=$(lsblk -s -nro NAME,TYPE "$src" 2>/dev/null | awk '$2 == "loop" || $1 ~ /^z?ram[0-9]/ {print $1; exit}')
     [[ -n $bad ]] && { echo "$fst on $bad"; return 0; }
     return 1
+}
+
+# disk_kind DIR: ssd if every disk under its filesystem is non-rotational, otherwise hdd. A RAID virtual
+# drive counts as a disk, and is what its controller says it is.
+disk_kind() {
+    lsblk -s -nro TYPE,ROTA "$(df --output=source "$1" | tail -1)" 2>/dev/null |
+        awk '$1 == "disk" {n++; if ($2 == 1) hdd = 1} END {print (n && !hdd) ? "ssd" : "hdd"}'
 }
 
 # exec_dir DIR...: the first DIR where programs can be run (not mounted noexec)
